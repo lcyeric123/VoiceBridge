@@ -16,3 +16,8 @@ def main():
     return 0
 if __name__ == "__main__":
     sys.exit(main())
+
+# VB setup command
+def vb_setup():
+    from setup import install
+    install()
