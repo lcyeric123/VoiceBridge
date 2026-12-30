@@ -1,0 +1,5 @@
+yt-dlp
+demucs
+faster-whisper
+piper-tts
+edge-tts

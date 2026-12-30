@@ -1,0 +1,10 @@
+venv/
+tmp/
+downloads*/
+separated/
+*.mp3
+*.mp4
+*.wav
+settings.json
+voice_library.json
+__pycache__/
