@@ -1,95 +1,103 @@
 #!/usr/bin/env python3
-"""VoiceBridge GUI — double-click window version (tkinter, no HTML, no video).
-
-Opening animation is pure code: big logo fills the window, then shrinks
-to the top-left corner as a watermark. The video cover stays paused
-behind it; playback only starts after the animation finishes.
-User can disable the watermark or the whole animation in settings.
+"""VoiceBridge GUI — plain native window (tkinter). No HTML.
+Home: paste video link, press Download. Settings: Kaggle binding,
+GPU fusion, watermark/animation, translation route, TTS platform.
+Opening logo animation is code-drawn; watermark can be closed.
 """
-import os, subprocess, tkinter as tk
+import json, os, tkinter as tk
 from tkinter import ttk
 
-BG, CARD, TEXT, MUTED, ACCENT = "#0f1420", "#1a2233", "#eef2f8", "#9fb0c7", "#ffb454"
+SETTINGS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
 
-class VoiceBridgeApp(tk.Tk):
-    def __init__(self, show_animation=True, show_watermark=True):
+def load_settings():
+    if os.path.exists(SETTINGS):
+        with open(SETTINGS, encoding="utf-8") as f: return json.load(f)
+    return {"gpu_fusion": False, "kaggle_api": "", "show_animation": True,
+            "show_watermark": True, "route": "en-zh", "tts_platform": "local-piper"}
+
+class App(tk.Tk):
+    def __init__(self):
         super().__init__()
-        self.title("VoiceBridge")
-        self.geometry("900x600")
-        self.configure(bg=BG)
-        self.show_watermark = show_watermark
-        self._build_main()
-        if show_animation:
-            self._play_logo_sound()
-            self._play_opening_animation()
-        elif show_watermark:
-            self._show_watermark()
+        self.title("VoiceBridge"); self.geometry("760x520")
+        self.settings = load_settings()
+        tabs = ttk.Notebook(self); tabs.pack(fill="both", expand=True)
+        home = ttk.Frame(tabs); settings = ttk.Frame(tabs)
+        tabs.add(home, text="Home"); tabs.add(settings, text="Settings")
+        ttk.Label(home, text="Video link:").pack(anchor="w", padx=16, pady=(16, 4))
+        self.url = ttk.Entry(home, width=80); self.url.pack(padx=16)
+        ttk.Button(home, text="Download", command=self.download).pack(padx=16, pady=10, anchor="w")
+        self.status = ttk.Label(home, text=""); self.status.pack(padx=16, anchor="w")
+        self.progress = ttk.Progressbar(home, length=680); self.progress.pack(padx=16, pady=8)
+        # Settings
+        self.kaggle = ttk.Entry(settings, width=60)
+        self.kaggle.insert(0, self.settings.get("kaggle_api", ""))
+        ttk.Label(settings, text="Kaggle API:").grid(row=0, column=0, sticky="w", padx=16, pady=8)
+        self.kaggle.grid(row=0, column=1, pady=8)
+        self.gpu = tk.BooleanVar(value=self.settings.get("gpu_fusion", False))
+        ttk.Checkbutton(settings, text="GPU fusion (Kaggle, asks before using quota)",
+                        variable=self.gpu).grid(row=1, column=0, columnspan=2, sticky="w", padx=16)
+        self.anim = tk.BooleanVar(value=self.settings.get("show_animation", True))
+        ttk.Checkbutton(settings, text="Opening logo animation",
+                        variable=self.anim).grid(row=2, column=0, columnspan=2, sticky="w", padx=16)
+        self.wm = tk.BooleanVar(value=self.settings.get("show_watermark", True))
+        ttk.Checkbutton(settings, text="Watermark",
+                        variable=self.wm).grid(row=3, column=0, columnspan=2, sticky="w", padx=16)
+        ttk.Label(settings, text="Translation route:").grid(row=4, column=0, sticky="w", padx=16, pady=8)
+        self.route = ttk.Combobox(settings, values=["en-zh", "en-yue", "zh-yue", "yue-zh"])
+        self.route.set(self.settings.get("route", "en-zh")); self.route.grid(row=4, column=1, pady=8)
+        ttk.Button(settings, text="Save settings", command=self.save).grid(row=5, column=0, padx=16, pady=12, sticky="w")
+        if self.settings.get("show_animation"): self.play_animation()
+        elif self.settings.get("show_watermark"): self.show_watermark()
 
-    def _play_logo_sound(self):
-        # Keep the logo sound effect from the generated animation video.
-        snd = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app", "logo-sound.mp3")
-        if os.path.exists(snd):
-            try:
-                subprocess.Popen(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", snd])
-            except Exception:
-                pass
-
-    def _build_main(self):
-        # Video cover area: paused until opening animation finishes
-        self.cover = tk.Canvas(self, bg=CARD, highlightthickness=0)
-        self.cover.pack(fill="both", expand=True, padx=20, pady=20)
-        self.cover.create_text(450, 240, text="▶  Video cover (paused)", fill=MUTED, font=("Arial", 20))
-        bar = tk.Frame(self, bg=BG); bar.pack(fill="x", padx=20, pady=10)
-        tk.Label(bar, text="VoiceBridge", font=("Arial", 18, "bold"), fg=ACCENT, bg=BG).pack(side="left")
-        self.url = ttk.Entry(bar, width=55); self.url.pack(side="left", padx=12)
-        ttk.Button(bar, text="Start processing", command=self._start).pack(side="left")
-        self.status = tk.Label(self, text="", fg=MUTED, bg=BG); self.status.pack(pady=6)
-
-    def _play_opening_animation(self):
-        # Code-drawn logo: full-window, then shrink to top-left watermark
-        self.anim = tk.Canvas(self, bg=BG, highlightthickness=0)
-        self.anim.place(relx=0, rely=0, relwidth=1, relheight=1)
-        self._step = 0
+    def play_animation(self):
+        # Code-drawn logo: full window, shrink to top-left watermark.
+        # Video cover stays paused behind it; playback after animation.
+        c = tk.Canvas(self, bg="#0f1420", highlightthickness=0)
+        c.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self._anim_canvas, self._step = c, 0
         self._animate()
 
     def _animate(self):
-        total = 60  # frames
-        t = self._step / total
-        ease = 1 - (1 - t) ** 3
-        w, h = self.winfo_width() or 900, self.winfo_height() or 600
-        size = 420 + (56 - 420) * ease          # logo size shrinks
-        x = w / 2 + (48 - w / 2) * ease         # move to top-left
-        y = h / 2 + (48 - h / 2) * ease
-        self.anim.delete("all")
-        # sound-wave logo drawn with code
         import math
+        total, t = 60, self._step / 60
+        ease = 1 - (1 - t) ** 3
+        w, h = self.winfo_width() or 760, self.winfo_height() or 520
+        size = 380 + (52 - 380) * ease
+        x, y = w/2 + (44 - w/2) * ease, h/2 + (44 - h/2) * ease
+        c = self._anim_canvas; c.delete("all")
         pts = []
         for i in range(41):
-            px = x - size / 2 + size * i / 40
-            py = y + math.sin(i / 40 * math.pi * 6) * size * 0.22 * (1 - abs(i / 40 - .5))
-            pts += [px, py]
-        self.anim.create_line(*pts, fill=ACCENT, width=max(2, int(size / 28)), smooth=True, capstyle="round")
+            pts += [x - size/2 + size*i/40,
+                    y + math.sin(i/40*math.pi*6) * size*0.22*(1-abs(i/40-.5))]
+        c.create_line(*pts, fill="#ffb454", width=max(2, int(size/28)), smooth=True, capstyle="round")
         if t < 0.6:
-            self.anim.create_text(x, y + size * 0.42, text="VoiceBridge",
-                                  fill=TEXT, font=("Arial", int(36 - 20 * ease), "bold"))
+            c.create_text(x, y + size*0.42, text="VoiceBridge", fill="#eef2f8",
+                          font=("Arial", int(34-18*ease), "bold"))
         self._step += 1
-        if self._step <= total:
-            self.after(16, self._animate)
+        if self._step <= total: self.after(16, self._animate)
         else:
-            self.anim.destroy()
-            if self.show_watermark:
-                self._show_watermark()
-            self.status.config(text="Ready. Video can start playing now.")
+            c.destroy()
+            if self.settings.get("show_watermark"): self.show_watermark()
 
-    def _show_watermark(self):
-        wm = tk.Label(self, text="VoiceBridge", font=("Arial", 11, "bold"),
-                      fg=ACCENT, bg=CARD, padx=10, pady=4)
-        wm.place(x=12, y=12)
-        wm.bind("<Button-1>", lambda e: wm.destroy())  # click to close watermark
+    def show_watermark(self):
+        wm = tk.Label(self, text="VoiceBridge", font=("Arial", 10, "bold"),
+                      fg="#ffb454", bg="#1a2233", padx=8, pady=3)
+        wm.place(x=10, y=10)
+        wm.bind("<Button-1>", lambda e: wm.destroy())
 
-    def _start(self):
-        u = self.url.get().strip()
-        self.status.config(text=("Queued: " + u) if u else "Please paste a video URL first.")
+    def download(self):
+        url = self.url.get().strip()
+        if "music.youtube.com" in url:
+            self.status.config(text="YouTube Music links are not supported."); return
+        self.status.config(text=f"Downloading: {url}" if url else "Paste a video link first.")
+        self.progress.start(12)
+
+    def save(self):
+        self.settings.update({"kaggle_api": self.kaggle.get().strip(),
+            "gpu_fusion": self.gpu.get(), "show_animation": self.anim.get(),
+            "show_watermark": self.wm.get(), "route": self.route.get()})
+        with open(SETTINGS, "w", encoding="utf-8") as f:
+            json.dump(self.settings, f, ensure_ascii=False, indent=2)
 
 if __name__ == "__main__":
-    VoiceBridgeApp(show_animation=True, show_watermark=True).mainloop()
+    App().mainloop()

@@ -11,7 +11,6 @@ VOICES = {
     "mandarin_male": ["zh_CN-chaowen-medium"],
     "cantonese_female": ["zh_HK-hiu-gaai-medium"],
 }
-PLATFORMS = ["local-piper", "edge-tts", "eist", "mimo", "cosyvoice", "elevenlabs", "openai"]
 
 def assign_voices(speakers, route="en-zh"):
     pool = (VOICES["cantonese_female"] if route.endswith("yue")
