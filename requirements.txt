@@ -1,5 +1,7 @@
 yt-dlp
 demucs
 faster-whisper
-piper-tts
+piper-tts[zh]
 sherpa-onnx
+transformers
+sentencepiece
