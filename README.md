@@ -66,7 +66,8 @@ python3 voicebridge_gui.py
 Paste a link, press download. Settings hold Kaggle binding, GPU fusion,
 opening animation / watermark switches, and translation route.
 The opening animation is code-drawn (transparent background, logo + name
-only): the big logo shrinks to a top-left watermark, then the video plays.
+only, ~2.5s with chime): the name pops and fades, the logo eases to a
+top-left watermark, then the video plays.
 Click the watermark to hide it, or disable the whole animation in settings.
 
 ### CLI / TUI
@@ -80,9 +81,9 @@ python3 voicebridge_tui.py         # terminal UI, mouse clickable
 | Step | Component |
 |---|---|
 | Download | yt-dlp (YouTube / Bilibili / other supported sites) |
-| Split vocals / background | Demucs |
+| Split vocals / background | Demucs on your Kaggle GPU |
 | Speaker detection | sherpa-onnx |
-| Speech to text | faster-whisper |
+| Speech to text | faster-whisper on your Kaggle GPU |
 | Translation | Opus-MT, local, line by line with timestamps |
 | Voice cloning | VoxCPM2 on your Kaggle GPU, from each speaker's own voice |
 | Render | ffmpeg (dub + background + watermark animation) |

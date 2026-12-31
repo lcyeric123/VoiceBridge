@@ -72,6 +72,68 @@ def split(video, job):
     log("split", "vocals + background ready (singing stays in background)")
     return vocals, background
 
+
+def split_on_kaggle(video, job, cfg):
+    """Split vocals/background on the user's Kaggle GPU (Demucs is GPU-hungry).
+    Audio goes up as compact mp3 in the notebook code; stems come back as mp3."""
+    run(["ffmpeg", "-y", "-v", "error", "-i", str(video), "-vn",
+         "-ar", "44100", "-ac", "2", "-b:a", "128k", str(job / "audio.mp3")])
+    b64 = base64.b64encode((job / "audio.mp3").read_bytes()).decode()
+    code = (
+        "import base64, pathlib, subprocess, sys\n"
+        "subprocess.run([sys.executable,'-m','pip','install','-q','demucs'],check=True)\n"
+        "import torch; assert torch.cuda.is_available(), 'No CUDA GPU'\n"
+        "print('GPU:', torch.cuda.get_device_name(0), flush=True)\n"
+        f"AUDIO_B64 = {b64!r}\n"
+        "work = pathlib.Path('/kaggle/working')\n"
+        "(work/'audio.mp3').write_bytes(base64.b64decode(AUDIO_B64))\n"
+        "subprocess.run([sys.executable,'-m','demucs','--two-stems=vocals','-d','cuda',"
+        "'-o',str(work/'separated'),str(work/'audio.mp3')],check=True)\n"
+        "base = work/'separated'/'htdemucs'/'audio'\n"
+        "for name in ('vocals','no_vocals'):\n"
+        "    subprocess.run(['ffmpeg','-y','-v','error','-i',str(base/f'{name}.wav'),"
+        "'-b:a','192k',str(work/f'{name}.mp3')],check=True)\n"
+        "subprocess.run([sys.executable,'-m','pip','install','-q','faster-whisper'],check=True)\n"
+        "from faster_whisper import WhisperModel\n"
+        "wm = WhisperModel('small', device='cuda', compute_type='float16')\n"
+        "segs, info = wm.transcribe(str(base/'vocals.wav'), vad_filter=True)\n"
+        "lines = [{'start': round(x.start,2), 'end': round(x.end,2), 'text': x.text.strip()} for x in segs if x.text.strip()]\n"
+        "import json as _json; (work/'lines.json').write_text(_json.dumps({'language': info.language, 'lines': lines}, ensure_ascii=False))\n"
+        "print('DONE split+stt', len(lines), flush=True)\n")
+    kg = Kaggle(cfg)
+    slug = "voicebridge-split-" + time.strftime("%Y%m%d%H%M%S")
+    res = kg.call("save_notebook", {
+        "newTitle": slug, "text": code, "language": "python",
+        "kernelType": "script", "isPrivate": True, "enableGpu": True,
+        "enableInternet": True, "datasetDataSources": [],
+        "competitionDataSources": [], "kernelDataSources": [],
+        "categoryIds": [], "machineShape": "NvidiaTeslaT4"})
+    log("kaggle", f"split dispatched {res.get('ref', slug)}")
+    user = cfg["kaggle_username"] or res.get("ref", "/").split("/")[2]
+    deadline = time.time() + 3600
+    while time.time() < deadline:
+        st = kg.call("get_notebook_session_status", {"userName": user, "kernelSlug": slug})
+        status = st.get("status", "?")
+        log("kaggle", f"split heartbeat status={status}")
+        if status == "COMPLETE":
+            break
+        if status in ("ERROR", "CANCELLED", "CANCEL_ACKNOWLEDGED"):
+            raise RuntimeError(f"Kaggle split job {status}")
+        time.sleep(30)
+    out = kg.call("list_notebook_session_output", {"userName": user, "kernelSlug": slug})
+    got = {}
+    for f in out.get("files", []):
+        if f["file_name"] in ("vocals.mp3", "no_vocals.mp3", "lines.json"):
+            dest = job / f["file_name"]
+            urllib.request.urlretrieve(f["url"], dest)
+            assert dest.stat().st_size > 1000
+            got[f["file_name"]] = dest
+    if len(got) != 3:
+        raise RuntimeError(f"split output incomplete: {list(got)}")
+    data = json.loads(got["lines.json"].read_text(encoding="utf-8"))
+    log("split", f"vocals + background + {len(data['lines'])} STT lines back from Kaggle GPU")
+    return got["vocals.mp3"], got["no_vocals.mp3"], data["lines"]
+
 # ---------- 3. speakers ----------
 def speakers(vocals, job):
     """Return [(start, end, speaker_id)] via sherpa-onnx; fallback one speaker."""
@@ -306,13 +368,20 @@ def render(video, background, lines, cloned, job, watermark=True):
     out = job / "VoiceBridge-output.mp4"
     logo = ROOT / "app" / "logo-transparent.png"
     if watermark and logo.exists():
-        # Opening animation in code: big logo shrinks to top-left watermark
-        # over 2s, then stays small. User can turn it off in settings.
+        # Opening animation in code, ~2.5s: big transparent logo + name pops
+        # in with the chime, name fades, logo eases (smoothstep, not linear)
+        # to the top-left watermark, then the film plays. Can be disabled.
         inputs += ["-loop", "1", "-i", str(logo)]
         li = len(cloned) + 2
-        fc.append(f"[{li}:v]scale=eval=frame:w='if(lt(t,2),320-(320-72)*t/2,72)':h=-1[wm]")
-        fc.append("[0:v][wm]overlay=x='if(lt(t,2),(W-w)/2*(1-t/2)+16*t/2,16)':"
-                  "y='if(lt(t,2),(H-h)/2*(1-t/2)+16*t/2,16)':shortest=1[vout]")
+        ease = "(1-pow(1-min(t/2.5,1),3))"  # ease-out cubic
+        fc.append(f"[{li}:v]scale=eval=frame:w='320-(320-72)*{ease}':h=-1[wm]")
+        fc.append("[0:v][wm]overlay="
+                  f"x='(W-w)/2*(1-{ease})+16*{ease}':"
+                  f"y='(H-h)/3*(1-{ease})+16*{ease}':shortest=1[base]")
+        fc.append("[base]drawtext=text='VoiceBridge':fontsize=44:fontcolor=white:"
+                  "borderw=2:bordercolor=black@0.6:x=(w-text_w)/2:y=h/3+180:"
+                  "alpha='if(lt(t,0.4),t/0.4,if(lt(t,1.8),1,max(0,1-(t-1.8)/0.7)))':"
+                  "enable='lt(t,2.5)'[vout]")
         vmap, vcodec = "[vout]", ["-c:v", "libx264", "-preset", "veryfast"]
     else:
         vmap, vcodec = "0:v", ["-c:v", "copy"]
@@ -335,10 +404,21 @@ def main():
     job = pathlib.Path(args.out) / time.strftime("%Y%m%d-%H%M%S")
     job.mkdir(parents=True, exist_ok=True)
     log("voicebridge", f"job {job} url={args.url}")
+    if cfg.get("gpu_fusion", True) and not args.yes:
+        ans = input("This will use your Kaggle GPU quota (split + clone). Continue? [y/N] ").strip().lower()
+        if ans not in ("y", "yes"):
+            raise SystemExit("Cancelled; no quota used.")
     video = download(args.url, job)
-    vocals, background = split(video, job)
-    segs, mono = speakers(vocals, job)
-    lines = stt(mono)
+    # GPU-heavy steps (Demucs split, Whisper STT, VoxCPM2 clone) run on the
+    # user's Kaggle GPU. Local only: download, speaker check, translation,
+    # reference cutting, render.
+    if cfg.get("gpu_fusion", True) and cfg.get("split_on_kaggle", True):
+        vocals, background, lines = split_on_kaggle(video, job, cfg)
+        segs, mono = speakers(vocals, job)
+    else:
+        vocals, background = split(video, job)
+        segs, mono = speakers(vocals, job)
+        lines = stt(mono)
     if not lines:
         raise SystemExit("No speech found.")
     for ln in lines:
