@@ -235,7 +235,7 @@ def references(mono, segs, lines, job):
             parts[0].replace(ref)
         else:
             lst = job / f"ref-{spk}.txt"
-            lst.write_text("".join(f"file '{p}'\n" for p in parts))
+            lst.write_text("".join(f"file '{p.resolve()}'\n" for p in parts))
             run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
                  "-i", str(lst), "-c", "copy", str(ref)])
         refs[spk] = ref
@@ -244,11 +244,44 @@ def references(mono, segs, lines, job):
         raise RuntimeError("no speaker has enough clean speech to clone")
     return refs
 
+
+# ---------- voice library (named speakers, stored locally) ----------
+VOICE_LIB = pathlib.Path.home() / ".voicebridge" / "voices"
+def voice_library():
+    VOICE_LIB.mkdir(parents=True, exist_ok=True)
+    idx = VOICE_LIB / "library.json"
+    return json.loads(idx.read_text(encoding="utf-8")) if idx.exists() else {}
+def save_voice(name, ref_path, sample_path=None):
+    """Store a named speaker's TTS reference voice locally for reuse.
+    Next run it is taken from local and sent to Kaggle (or local GPU)."""
+    lib = voice_library()
+    dest = VOICE_LIB / f"{name}.wav"
+    dest.write_bytes(pathlib.Path(ref_path).read_bytes())
+    entry = {"name": name, "ref": str(dest), "saved": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if sample_path:
+        sample = VOICE_LIB / f"{name}-sample.wav"
+        sample.write_bytes(pathlib.Path(sample_path).read_bytes())
+        entry["sample"] = str(sample)
+    lib[name] = entry
+    (VOICE_LIB / "library.json").write_text(json.dumps(lib, ensure_ascii=False, indent=2), encoding="utf-8")
+    log("voices", f"saved '{name}' to local voice library")
+    return entry
+def name_speakers(refs, job):
+    """Add user identification: play a short sample per speaker, user
+    confirms who it is and names them; the voice is stored locally."""
+    for spk, ref in refs.items():
+        sample = job / f"speaker-{spk}-sample.wav"
+        run(["ffmpeg", "-y", "-v", "error", "-t", "5", "-i", str(ref), str(sample)])
+        print(f"Speaker {spk} sample: {sample}  (listen, then name them)")
+        name = input(f"Name for speaker {spk} (blank = skip): ").strip()
+        if name:
+            save_voice(name, ref, sample)
+
 # ---------- 7. Kaggle clone (user's own GPU quota) ----------
 def kaggle_code(lines, refs):
     payload = {"refs": {str(k): base64.b64encode(v.read_bytes()).decode()
                         for k, v in refs.items()},
-               "lines": [{"index": i, "start": ln["start"], "speaker": ln["speaker"],
+               "lines": [{"index": ln.get("_idx", i), "start": ln["start"], "speaker": ln["speaker"],
                           "text": ln["zh"]} for i, ln in enumerate(lines)]}
     return (
         "import base64, json, pathlib, subprocess, sys\n"
@@ -306,6 +339,28 @@ class Kaggle:
             return json.loads(r.read())
 
 def clone_on_kaggle(lines, refs, job, cfg, assume_yes=False):
+    gpus = max(1, int(cfg.get("gpus", 1)))
+    if gpus > 1 and len(lines) > gpus:
+        # Multi-GPU mode: user chooses how many Kaggle GPUs to spend;
+        # lines are split into chunks, one job per GPU, run in parallel.
+        from concurrent.futures import ThreadPoolExecutor
+        indexed = [dict(ln, _idx=i) for i, ln in enumerate(lines)]
+        chunks = [indexed[i::gpus] for i in range(gpus)]
+        log("kaggle", f"multi-GPU mode: {gpus} GPUs, chunks {[len(c) for c in chunks]}")
+        def one(idx_chunk):
+            idx, chunk = idx_chunk
+            sub = job / f"gpu{idx}"; sub.mkdir(exist_ok=True)
+            return _clone_one(chunk, refs, sub, cfg, assume_yes=True, suffix=f"-{idx}")
+        with ThreadPoolExecutor(max_workers=gpus) as ex:
+            results = list(ex.map(one, enumerate(chunks)))
+        got = []
+        for files in results:
+            for f in files:
+                dest = job / f.name; dest.write_bytes(f.read_bytes()); got.append(dest)
+        return sorted(got)
+    return _clone_one(lines, refs, job, cfg, assume_yes)
+
+def _clone_one(lines, refs, job, cfg, assume_yes=False, suffix=""):
     if not cfg.get("gpu_fusion", True):
         raise SystemExit("GPU fusion is off in settings; cloning needs a GPU.")
     if not assume_yes:
@@ -313,7 +368,7 @@ def clone_on_kaggle(lines, refs, job, cfg, assume_yes=False):
         if ans not in ("y", "yes"):
             raise SystemExit("Cancelled; no quota used.")
     kg = Kaggle(cfg)
-    slug = "voicebridge-auto-" + time.strftime("%Y%m%d%H%M%S")
+    slug = "voicebridge-auto-" + time.strftime("%Y%m%d%H%M%S") + suffix
     code = kaggle_code(lines, refs)
     (job / "kaggle_clone.py").write_text(code, encoding="utf-8")
     res = kg.call("save_notebook", {
@@ -399,19 +454,43 @@ def main():
     ap.add_argument("--out", default="voicebridge-jobs")
     ap.add_argument("--route", default="en-zh")
     ap.add_argument("--yes", action="store_true", help="skip Kaggle quota prompt")
+    ap.add_argument("--name-voices", action="store_true",
+                    help="after splitting, listen to a short sample per speaker and name them into the local voice library")
+    ap.add_argument("--gpus", type=int, default=0, help="multi-GPU mode: how many Kaggle GPUs to use in parallel (0 = config)")
+    ap.add_argument("--lang", default="zh", choices=["zh", "en"], help="interface language")
+    ap.add_argument("--resume", default="", help="resume an existing job folder, skipping finished steps")
+    ap.add_argument("--voice", default="",
+                    help="reuse a named voice from the local library instead of cutting a new reference")
     args = ap.parse_args()
     cfg = load_config()
-    job = pathlib.Path(args.out) / time.strftime("%Y%m%d-%H%M%S")
+    if args.gpus:
+        cfg["gpus"] = args.gpus
+    job = pathlib.Path(args.resume) if args.resume else pathlib.Path(args.out) / time.strftime("%Y%m%d-%H%M%S")
     job.mkdir(parents=True, exist_ok=True)
     log("voicebridge", f"job {job} url={args.url}")
     if cfg.get("gpu_fusion", True) and not args.yes:
         ans = input("This will use your Kaggle GPU quota (split + clone). Continue? [y/N] ").strip().lower()
         if ans not in ("y", "yes"):
             raise SystemExit("Cancelled; no quota used.")
-    video = download(args.url, job)
+    existing = list(job.glob("source.*"))
+    video = existing[0] if existing else download(args.url, job)
+    if existing: log("voicebridge", f"resume: using {video.name}")
     # GPU-heavy steps (Demucs split, Whisper STT, VoxCPM2 clone) run on the
     # user's Kaggle GPU. Local only: download, speaker check, translation,
     # reference cutting, render.
+    cached_vocals = job / "separated/htdemucs/audio/vocals.wav"
+    cached_bg = job / "separated/htdemucs/audio/no_vocals.wav"
+    if cached_vocals.exists() and cached_bg.exists() and (job / "lines.json").exists():
+        log("voicebridge", "resume: split + STT + translation already done")
+        vocals, background = cached_vocals, cached_bg
+        segs, mono = speakers(vocals, job)
+        lines = json.loads((job / "lines.json").read_text(encoding="utf-8"))
+        for ln in lines:
+            ln["speaker"] = speaker_of(segs, ln["start"], ln["end"])
+        refs = references(mono, segs, lines, job)
+        cloned = clone_on_kaggle(lines, refs, job, cfg, assume_yes=True)
+        out = render(video, background, lines, cloned, job, cfg.get("watermark", True))
+        log("voicebridge", f"ALL DONE -> {out}"); print(out); return
     if cfg.get("gpu_fusion", True) and cfg.get("split_on_kaggle", True):
         vocals, background, lines = split_on_kaggle(video, job, cfg)
         segs, mono = speakers(vocals, job)
@@ -427,6 +506,14 @@ def main():
     (job / "lines.json").write_text(json.dumps(lines, ensure_ascii=False, indent=2),
                                     encoding="utf-8")
     refs = references(mono, segs, lines, job)
+    if args.voice:
+        lib = voice_library()
+        if args.voice not in lib:
+            raise SystemExit(f"voice '{args.voice}' not in local library: {list(lib)}")
+        refs = {spk: pathlib.Path(lib[args.voice]["ref"]) for spk in refs}
+        log("voices", f"reusing local voice '{args.voice}' -> Kaggle")
+    if args.name_voices:
+        name_speakers(refs, job)
     cloned = clone_on_kaggle(lines, refs, job, cfg, assume_yes=args.yes)
     out = render(video, background, lines, cloned, job, cfg.get("watermark", True))
     log("voicebridge", f"ALL DONE -> {out}")
